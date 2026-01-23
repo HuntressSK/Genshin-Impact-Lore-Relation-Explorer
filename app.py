@@ -1,10 +1,12 @@
 import streamlit as st
 import pandas as pd
 import networkx as nx
+import altair as alt
 from pyvis.network import Network
 import itertools
 import streamlit.components.v1 as components
 import os
+import re
 
 # ==========================================
 # 1. KONFIGURASI HALAMAN WEB
@@ -14,6 +16,19 @@ st.set_page_config(
     page_icon="🔮",
     layout="wide"
 )
+# --- TAMBAHAN: CSS HACK BUAT KURSOR ---
+st.markdown("""
+    <style>
+    /* Paksa kursor jadi 'tangan' (pointer) saat hover di Dropdown/Selectbox */
+    div[data-baseweb="select"] > div {
+        cursor: pointer !important;
+    }
+    /* Biar ikon panah kecilnya juga ikut berubah */
+    div[data-baseweb="select"] svg {
+        cursor: pointer !important;
+    }
+    </style>
+""", unsafe_allow_html=True)
 
 # Judul & Header
 st.title("🔮 Genshin Impact Lore & Relation Explorer")
@@ -21,13 +36,12 @@ st.markdown("### Sistem Tanya Jawab Lore Archon Quest Fontaine Berbasis Knowledg
 st.divider()
 
 # ==========================================
-# 2. FUNGSI LOAD DATA (CACHE BIAR CEPAT)
+# 2. FUNGSI LOAD DATA (VERSI ANTI-AMBIGU & REGEX)
 # ==========================================
 @st.cache_data
 def load_data():
     # A. Load Kamus (Excel)
     try:
-        # Ganti sheet_name sesuai file kamu (kamus_ner_fixed)
         df_kamus = pd.read_excel('kamus_ner_fixed.xlsx')
         
         # Normalisasi
@@ -35,14 +49,10 @@ def load_data():
         df_kamus['text'] = df_kamus['text'].str.strip()
         df_kamus['description'] = df_kamus['description'].str.strip()
         
-        # Bikin Dictionary
         kamus_deskripsi = dict(zip(df_kamus['text'], df_kamus['description']))
         kamus_label = dict(zip(df_kamus['text'], df_kamus['label']))
-        
-        # Bikin List Entity buat Dropdown Search
         list_entity = sorted(df_kamus['text'].unique().tolist())
         
-        status_excel = "✅ Kamus Loaded"
     except Exception as e:
         st.error(f"Error loading Excel: {e}")
         return None, None, None, None, None
@@ -52,19 +62,25 @@ def load_data():
         with open('full_fontaine.txt', 'r', encoding='utf-8') as f:
             full_text = f.read()
             
-        # Logika Bangun Relasi (Sama kayak Colab)
         lines = full_text.split('\n')
         relationships = []
-        
-        # Kita pakai set keys dari kamus label buat deteksi
         entity_keys = list(kamus_label.keys())
         
+        # --- PERBAIKAN: Pre-compile Regex biar Cepat & Akurat ---
+        # Kita bikin pola pencarian kata utuh (\bkata\b)
+        # Ini mencegah "Fonta" terdeteksi di dalam "Fontaine"
+        patterns = {}
+        for entity in entity_keys:
+            # \b artinya batas kata (Word Boundary)
+            patterns[entity] = re.compile(rf"\b{re.escape(entity)}\b")
+
         for line in lines:
             if not line.strip(): continue
             
             found = []
-            for entity in entity_keys:
-                if entity in line:
+            for entity, pattern in patterns.items():
+                # Cek pake Regex: Apakah kata ini muncul sebagai KATA UTUH?
+                if pattern.search(line):
                     found.append(entity)
             
             found = list(set(found))
@@ -72,15 +88,12 @@ def load_data():
                 for pair in itertools.combinations(found, 2):
                     relationships.append({'Source': pair[0], 'Target': pair[1]})
         
-        # Buat DataFrame & Graf
         if relationships:
             df_rel = pd.DataFrame(relationships)
             df_rel = df_rel.groupby(['Source', 'Target']).size().reset_index(name='Weight')
             G = nx.from_pandas_edgelist(df_rel, 'Source', 'Target', 'Weight')
         else:
             G = nx.Graph()
-            
-        status_txt = "✅ Graph Built"
             
     except Exception as e:
         st.error(f"Error processing Text/Graph: {e}")
@@ -92,12 +105,12 @@ def load_data():
 kamus_deskripsi, kamus_label, list_entity, G, df_rel = load_data()
 
 # ==========================================
-# 3. SIDEBAR (PENCARIAN)
+# 3. SIDEBAR (PENCARIAN & GLOBAL STATS)
 # ==========================================
 with st.sidebar:
     st.header("🔍 Cari Entitas")
     
-    # Dropdown Search (Bisa diketik)
+    # Dropdown Search
     selected_entity = st.selectbox(
         "Pilih Karakter / Lokasi / Item:",
         options=list_entity,
@@ -105,7 +118,32 @@ with st.sidebar:
         placeholder="Ketik nama (contoh: Furina)..."
     )
     
-    st.info("💡 **Tips:** Ketik nama untuk mencari definisi dan melihat jaringan sosialnya.")
+    st.divider()
+    
+    # --- FITUR BARU: GLOBAL INSIGHT ---
+    st.subheader("📊 Statistik Global")
+    if G:
+        top_nodes = sorted(G.degree, key=lambda x: x[1], reverse=True)[:5]
+        
+        # Bikin Dataframe
+        top_df = pd.DataFrame(top_nodes, columns=['Nama', 'Koneksi'])
+        
+        # GANTI BAGIAN INI: Pake Altair biar Static (Gak bisa di-scroll)
+        chart = alt.Chart(top_df).mark_bar(color="#00C0F2").encode(
+            x=alt.X('Koneksi', title='Jumlah Interaksi'),
+            y=alt.Y('Nama', sort='-x', title=''), # Sort biar yang gede di atas
+            tooltip=['Nama', 'Koneksi']
+        ).properties(
+            title="Top 5 Paling Berpengaruh"
+        )
+        
+        # Tampilkan Chart (Tanpa fitur zoom/pan)
+        st.altair_chart(chart, use_container_width=True)
+        
+        st.caption(f"Total Entitas: {G.number_of_nodes()}")
+        st.caption(f"Total Hubungan: {G.number_of_edges()}")
+
+    st.info("💡 **Insight:** Grafik di atas menunjukkan karakter dengan interaksi terbanyak (Centrality tertinggi) dalam cerita.")
 
 # ==========================================
 # 4. LOGIKA TAMPILAN UTAMA
@@ -136,6 +174,40 @@ if selected_entity:
         if selected_entity in G:
             degree = G.degree[selected_entity]
             st.metric("Total Interaksi", f"{degree} Koneksi")
+            st.divider()
+            st.markdown("#### 🤝 Analisis Koneksi")
+
+        if selected_entity in G:
+            # Ambil semua tetangga & berat interaksinya
+            neighbors = []
+            for neighbor in G.neighbors(selected_entity):
+                weight = G[selected_entity][neighbor]['Weight']
+                role = kamus_label.get(neighbor, "Unknown")
+                neighbors.append({"Entitas": neighbor, "Role": role, "Interaksi": weight})
+            
+            # Ubah ke DataFrame & Sortir
+            df_neighbors = pd.DataFrame(neighbors)
+            
+            if not df_neighbors.empty:
+                df_neighbors = df_neighbors.sort_values(by="Interaksi", ascending=False).head(5)
+                
+                # Tampilkan Tabel Rapi tanpa Index
+                st.dataframe(
+                    df_neighbors, 
+                    hide_index=True, 
+                    use_container_width=True,
+                    column_config={
+                        "Interaksi": st.column_config.ProgressColumn(
+                            "Kekuatan Hubungan",
+                            format="%d x",
+                            min_value=0,
+                            max_value=int(df_neighbors["Interaksi"].max()),
+                        )
+                    }
+                )
+                st.caption("Tabel di atas menunjukkan 5 entitas yang paling sering muncul bersama karakter ini.")
+            else:
+                st.write("Belum ada data interaksi signifikan.")
 
     # --- KOLOM KANAN: GRAF RELASI (VISUALISASI) ---
     with col2:
